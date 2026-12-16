@@ -5,6 +5,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createGzip, gunzipSync } from 'node:zlib';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
@@ -47,6 +48,7 @@ async function main() {
   if (!fs.existsSync(planFile)) throw new Error(`找不到 plan 文件: ${planFile}`);
   const plan = JSON.parse(fs.readFileSync(planFile, 'utf8'));
   const baselineCatalog = loadBaseline(baselineCatalogPath);
+  if (plan.from_tag && !baselineCatalog) throw new Error('计划需要上版目录，拒绝在缺失基线时合并');
   const baselineMap = new Map((baselineCatalog || []).map((card) => [card.id, card]));
   if (baselineCatalog) {
     const actualBaselineHash = catalogHash(baselineCatalog);
@@ -59,7 +61,12 @@ async function main() {
   }
 
   const crawledCatalog = new Map();
-  const gone = new Set();
+  const carriedGone = new Set(plan.carried_gone || []);
+  if (carriedGone.size && (!baselineCatalog || plan.mode === 'full')) throw new Error('全量构建不能沿用下架条目');
+  for (const id of carriedGone) {
+    if (baselineMap.has(id)) throw new Error(`下架标记与基线有效卡冲突: ${id}`);
+  }
+  const gone = new Set(carriedGone);
   const invalid = new Map();
   const plannedFetch = new Set();
 
@@ -68,6 +75,7 @@ async function main() {
     for (const part of shard.parts) {
       for (const item of part.items || []) {
         if (plannedFetch.has(item.id)) throw new Error(`plan 内重复抓取 ID: ${item.id}`);
+        if (carriedGone.has(item.id)) throw new Error(`下架复用与抓取任务冲突: ${item.id}`);
         plannedFetch.add(item.id);
       }
 
@@ -171,6 +179,8 @@ async function main() {
   }
 
   const sitemapTotal = (plan.sitemap_entries || []).length;
+  if (!sitemapTotal || !finalCatalogMap.size) throw new Error('目录为空，拒绝发布');
+  if (plannedFetch.size && invalid.size === plannedFetch.size) throw new Error('本批抓取全部失败，拒绝发布');
   console.log(`[Merge] 条目归因: Sitemap总数=${sitemapTotal}, 新抓取=${fetchedCount}, 基线复用=${reusedCount}, 失败暂留=${retainedOnFailure}, 下架=${gone.size}, 异常缺口=${gapCount}`);
 
   if (sitemapTotal > 0 && gapCount / sitemapTotal > 0.005) {
@@ -179,7 +189,7 @@ async function main() {
 
   const finalCatalog = canonicalCatalog([...finalCatalogMap.values()]);
   const finalBytes = catalogBytes(finalCatalog);
-  const finalHash = catalogHash(finalCatalog);
+  const finalHash = sha256Hex(finalBytes);
 
   const sourceManifest = createSourceManifest({
     tag: toTag,
@@ -201,7 +211,7 @@ async function main() {
   // 输出 Delta（只要有上一版基线就产出，无论本次抓取是否为全量审计/强制全量，确保下游永远能走增量）
   let deltaSummary = null;
   if (baselineCatalog) {
-    const baseHash = catalogHash(baselineCatalog);
+    const baseHash = plan.from_catalog_hash; // 入口已与基线实际哈希核对
     const delta = diffCatalogs(baselineCatalog, finalCatalog, {
       fromTag: plan.from_tag,
       toTag,
@@ -240,6 +250,11 @@ async function main() {
     updated_at: new Date().toISOString(),
     published: false,
     sitemap_unique_total: sitemapTotal,
+    quality: {
+      planned: plannedFetch.size, fetched: fetchedCount, reused: reusedCount,
+      confirmed_gone: gone.size - carriedGone.size, carried_gone: carriedGone.size,
+      retained_on_failure: retainedOnFailure, missing: gapCount,
+    },
     catalog_total: finalCatalog.length,
     catalog_hash: finalHash,
     source_hash: sourceManifest.source_hash,
@@ -256,7 +271,7 @@ async function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === new URL(process.argv[1], 'file:').href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((e) => {
     console.error('FATAL:', e);
     process.exit(1);

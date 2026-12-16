@@ -5,6 +5,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { normalizeCover, safeDate, normalizeCard } from '../lib/catalog_util.js';
 import { fetchText as httpFetchText, createBreaker } from '../lib/http.mjs';
 
@@ -46,12 +47,13 @@ function parseCard(text, id) {
     base = JSON.parse(text.split(/\r?\n+data:\r?\n?/)[0] || '{}');
   } catch { return { reason: 'bad_payload' }; }
   const sd = base?.seriesDetail;
+  if (typeof sd?.series_id === 'string' && sd.series_id && sd.series_id !== id) return { reason: 'wrong_id' };
   if (!sd) return { reason: base?.isSuccess === false ? 'loader_fail' : 'no_seriesDetail' };
   const title = String(sd.series_name || sd.series_title || '').trim().split('\n')[0];
   const eps = Number(sd.episode_cnt || sd.series_episode_info?.episode_cnt || 0);
   if (!title) return { reason: 'no_title' };
   if (!(eps > 0)) return { reason: 'no_episodes' };
-  const tags = (Array.isArray(sd.tags) ? sd.tags : []).map((t) => String(t).trim()).filter(Boolean).slice(0, 6);
+  const tags = (Array.isArray(sd.tags) ? sd.tags : []).map((t) => String(t).trim()).filter(Boolean);
   const new_at = safeDate(sd.first_visible_time, id);
   return {
     card: {
@@ -187,7 +189,7 @@ async function main() {
       for (const [id] of retryable) invalid.delete(id);
       const retryItems = retryable.map(([id]) => ({ id }));
       cursor = 0;
-      await Promise.all(Array.from({ length: 2 }, async () => {
+      await Promise.all(Array.from({ length: Math.min(concurrency, 2) }, async () => {
         for (;;) {
           if (expired()) { deadlineHit = true; return; }
           const idx = cursor++;
@@ -211,6 +213,7 @@ async function main() {
 
   save();
   const gap = items.length - found.size - gone.size;
+  if (invalid.size) console.log('[原因统计]', JSON.stringify([...invalid.values()].reduce((a, v) => { a[v] = (a[v] || 0) + 1; return a; }, {})));
   const gapRatio = items.length > 0 ? gap / items.length : 0;
   console.log(`[shard ${shard} part ${part}] 完成: assigned=${items.length} found=${found.size} gone=${gone.size} invalid=${invalid.size} gap=${gap}${deadlineHit ? ' [已到时限，提前收工]' : ''}`);
   // 数据缺口是「业务结果」，不是「工程故障」：部分失败只告警，由 merge 阶段的全局缺口阈值统一把关。
@@ -226,7 +229,7 @@ async function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === new URL(process.argv[1], 'file:').href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((e) => {
     console.error('FATAL:', e);
     process.exit(1);

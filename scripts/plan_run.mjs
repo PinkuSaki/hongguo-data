@@ -6,6 +6,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import {
   CATALOG_SCHEMA,
@@ -53,7 +54,9 @@ async function loadSitemaps(sitemapDir, site) {
     const text = sitemapDir
       ? fs.readFileSync(path.join(sitemapDir, `index${s}.xml`), 'utf8')
       : await fetchText(`${site}/sitemap/hongguoduanju/index${s}.xml`);
-    sitemaps.push({ shard: s, entries: parseSitemapEntries(text) });
+    const entries = parseSitemapEntries(text);
+    if (!entries.size || !/<\/urlset>\s*$/.test(text)) throw new Error(`Sitemap 分片 ${s} 为空或不完整`);
+    sitemaps.push({ shard: s, entries });
   }
   return sitemaps;
 }
@@ -83,6 +86,7 @@ export function buildPlan({ sitemaps, baselineManifest, parts = 4, mode = 'incre
 
   const shardIds = sitemaps.map((item) => item.shard);
   const currentManifestEntries = [];
+  const carriedGone = [];
   const shardBuckets = new Map();
   for (const s of shardIds) {
     shardBuckets.set(s, {
@@ -94,9 +98,13 @@ export function buildPlan({ sitemaps, baselineManifest, parts = 4, mode = 'incre
   }
 
   for (const [id, { shard, lastmod }] of allCurrent.entries()) {
-    currentManifestEntries.push([id, lastmod, 'ok']);
     const base = baselineEntries.get(id);
-    const needFetch = isFull || !base || base.lastmod !== lastmod || base.status !== 'ok';
+    // 已确认的 404/410 在 lastmod 没变时沿用。临时失败 invalid 必须再次核实。
+    const unchangedMod = !isFull && base && base.lastmod === lastmod;
+    const keepGone = unchangedMod && base.status === 'gone';
+    if (keepGone) carriedGone.push(id);
+    currentManifestEntries.push([id, lastmod, keepGone ? 'gone' : 'ok']);
+    const needFetch = !unchangedMod || base.status === 'invalid';
     const part = partForId(id, parts);
     const sBucket = shardBuckets.get(shard);
     sBucket.total++;
@@ -105,7 +113,7 @@ export function buildPlan({ sitemaps, baselineManifest, parts = 4, mode = 'incre
       sBucket.fetch_count++;
       sBucket.parts[part].fetch_count++;
       sBucket.parts[part].items.push({ id, lastmod });
-    } else {
+    } else if (!keepGone) {
       sBucket.reuse_count++;
     }
   }
@@ -142,8 +150,10 @@ export function buildPlan({ sitemaps, baselineManifest, parts = 4, mode = 'incre
       sitemap_unique_total: allCurrent.size,
       total_fetch: totalFetch,
       total_reuse: totalReuse,
+      total_carried_gone: carriedGone.length,
     },
     sitemap_entries: sitemapEntriesSorted,
+    carried_gone: carriedGone,
     shard_ids: shardIds,
     shards,
   };
@@ -161,7 +171,9 @@ async function main() {
   console.log(`[Plan] 开始规划: mode=${mode}, baseline=${baselineManifestPath || 'none'}, source=${sitemapDir || site}`);
   const sitemaps = await loadSitemaps(sitemapDir, site);
   const baselineManifest = loadBaseline(baselineManifestPath);
+  if (baselineManifestPath && !baselineManifest) throw new Error('指定的基线清单不存在');
   const plan = buildPlan({ sitemaps, baselineManifest, parts, mode });
+  console.log(`[Plan] 沿用已确认下架状态 ${plan.summary.total_carried_gone} 条`);
 
   fs.writeFileSync(path.join(outDir, 'plan.json'), JSON.stringify(plan, null, 2));
   for (const s of plan.shards) {
@@ -172,7 +184,7 @@ async function main() {
   console.log(`[Plan] 规划完成: shards=${plan.shard_ids.length} [${plan.shard_ids.join(',')}], unique=${plan.summary.sitemap_unique_total}, fetch=${plan.summary.total_fetch}, reuse=${plan.summary.total_reuse}, unchanged=${plan.unchanged}`);
 }
 
-if (process.argv[1] && import.meta.url === new URL(process.argv[1], 'file:').href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((e) => {
     console.error('FATAL:', e);
     process.exit(1);

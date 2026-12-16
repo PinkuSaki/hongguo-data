@@ -12,7 +12,9 @@ import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import os from 'node:os';
+import { buildPlan } from './plan_run.mjs';
 import {
   canonicalCatalog,
   catalogBytes,
@@ -20,9 +22,7 @@ import {
   createSourceManifest,
 } from '../lib/catalog_util.js';
 
-const testDir = '/tmp/hg_incremental_strict_e2e_v3';
-fs.rmSync(testDir, { recursive: true, force: true });
-fs.mkdirSync(testDir, { recursive: true });
+const testDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hg-incremental-'));
 const REPO_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // 同步端脚本（hongguo-web）默认是同级目录；按实际存在 lib/catalog_db.js 的路径挑选，
 // 避免在「本仓库克隆在别处」时把路径写死。
@@ -74,6 +74,9 @@ async function main() {
     baseItems.push(card);
     baseManifestEntries.push([id, '2026-09-28T12:00:00+08:00', 'ok']);
   }
+  const oldGone = '7600000000000001999';
+  const oldMod = '2026-09-28T12:00:00+08:00';
+  baseManifestEntries.push([oldGone, oldMod, 'gone']);
   const baseCatalog = canonicalCatalog(baseItems);
   const baseGz = gzipSync(catalogBytes(baseCatalog), { level: 9 });
   const baseManifest = createSourceManifest({
@@ -91,7 +94,12 @@ async function main() {
   // 2. 构造今天的 Sitemap 条目（删 10 部，改 20 部，新增 30 部）
   // 注意：分片划分在下方 Mock 服务中按 SHARD_IDS 动态切分，此处只维护全量条目
   // 注入跨 Sitemap 重复 ID 与不同 lastmod（真实官网常态），检验归一化自愈
-  const currentEntries = [];
+  const currentEntries = [{ id: oldGone, mod: oldMod }];
+  const retryPlan = buildPlan({
+    sitemaps: [{ shard: 1, entries: [[oldGone, '2026-10-02'], ['123', oldMod]] }],
+    baselineManifest: { entries: [[oldGone, oldMod, 'gone'], ['123', oldMod, 'invalid']] },
+  });
+  ok(retryPlan.summary.total_fetch === 2 && !retryPlan.unchanged, '修改过的下架项与临时失败项均重试');
   for (let i = 1; i <= 1000; i++) {
     if (i <= 10) continue; // 删除 1..10
     const id = `7600000000000000${String(i).padStart(3, '0')}`;
@@ -150,7 +158,7 @@ async function main() {
           episode_cnt: 100,
           series_cover: `https://p3-novel.byteimg.com/novel-pic/img_${id}.jpg`,
           series_intro: `简介_${id}`,
-          tags: ['都市', '豪门'],
+          tags: ['都市', '豪门', '重生', '爱情', '逆袭', '悬疑', '家庭', '剧情'],
           first_visible_time: Math.floor(new Date('2026-10-02T12:00:00Z').getTime() / 1000),
         },
       };
@@ -219,6 +227,12 @@ async function main() {
     ]);
 
     const summary = JSON.parse(fs.readFileSync(path.join(distDir, 'summary.json'), 'utf8'));
+    const next = JSON.parse(gunzipSync(fs.readFileSync(path.join(distDir, 'source_manifest.json.gz'))));
+    const nextPlan = buildPlan({ sitemaps: [{ shard: 1, entries: plan.sitemap_entries }], baselineManifest: next });
+    ok(!requestedPlayerIds.has(oldGone) && summary.quality.carried_gone === 1 && summary.quality.missing === 0
+      && nextPlan.unchanged && !nextPlan.summary.total_fetch, '已确认下架项无变化时不请求，不记缺口，次日沿用');
+    ok(JSON.parse(gunzipSync(fs.readFileSync(path.join(distDir, 'catalog.delta.json.gz')))).added[0].tags.length === 8,
+      '增量保留第七个及以后的题材标签');
     const deltaSummary = JSON.parse(fs.readFileSync(path.join(distDir, 'delta.summary.json'), 'utf8'));
     ok(summary.catalog_total === 1020, '真实产物条目数完全正确', `1020 条`);
     ok(deltaSummary.added_count === 30 && deltaSummary.modified_count === 20 && deltaSummary.deleted_count === 10, '真实产物 Delta 增删改精准', `+30 / ~20 / -10`);
@@ -266,6 +280,7 @@ async function main() {
       `mode=${auditPlan.mode} from=${auditPlan.from_tag} fetch=${auditPlan.summary.total_fetch}`
     );
 
+    ok(!auditPlan.carried_gone.length && auditPlan.summary.total_fetch === 1021, '手动全量重新核实下架项');
     const auditShardsDir = path.join(testDir, 'shards_audit');
     for (const s of SHARD_IDS) {
       for (let p = 0; p < 4; p++) {
@@ -298,11 +313,15 @@ async function main() {
     );
 
     // 7. 启动 Mock Release 服务测试 Web 端 build_sqlite_catalog.mjs
+    if (!WEB_DIR) {
+      console.log(`本仓库 ${passed} 项测试通过。未找到 hongguo-web，跳过可选的 SQLite 同步测试。`);
+      return;
+    }
     const webDataDir = path.join(testDir, 'web_data');
     fs.mkdirSync(webDataDir, { recursive: true });
     const dbPath = path.join(webDataDir, 'hongguo_catalog.db');
     // 初始化本地 SQLite 处于基线状态（1000 部，版本 hash 对齐 baseCatalog）
-    const { CatalogDatabase } = await import(path.join(WEB_DIR, 'lib/catalog_db.js'));
+    const { CatalogDatabase } = await import(pathToFileURL(path.join(WEB_DIR, 'lib/catalog_db.js')));
     let initDb = new CatalogDatabase(dbPath);
     initDb.rebuildAll(baseCatalog, { hash: catalogHash(baseCatalog), tag: 'full-20261001' });
     try { initDb.db.close(); } catch {}

@@ -1,4 +1,4 @@
-name: Build Full Catalog
+name: Daily Hongguo Catalog
 
 on:
   schedule:
@@ -10,6 +10,8 @@ on:
         description: '构建模式: incremental (增量优先) 或 full (强制全量)'
         required: false
         default: 'incremental'
+        type: choice
+        options: [incremental, full]
       concurrency:
         description: '单 job 并发请求数'
         required: false
@@ -24,7 +26,10 @@ on:
         default: 'true'
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  NODE_OPTIONS: --max-old-space-size=8192
 
 concurrency:
   group: build-full-catalog
@@ -35,76 +40,65 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
-      mode: ${{ steps.plan_step.outputs.mode }}
       unchanged: ${{ steps.plan_step.outputs.unchanged }}
-      from_tag: ${{ steps.plan_step.outputs.from_tag }}
-      has_baseline: ${{ steps.plan_step.outputs.has_baseline }}
       shards: ${{ steps.plan_step.outputs.shards }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Fetch latest baseline release assets
         id: base
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           mkdir -p baseline
-          MODE="${{ github.event.inputs.mode || 'incremental' }}"
-          DOW=$(date -u +%w)
-          IS_AUDIT=false
-          if [ "$MODE" = "full" ] || [ "$DOW" = "0" ]; then
-            echo "全量审计构建 (mode=$MODE, dow=$DOW) — 全量抓取修偏，但仍拉取基线以生成 Delta 增量包"
-            IS_AUDIT=true
+          SOURCE_REPO="$GITHUB_REPOSITORY"
+          # 仅本仓库尚无正式发布时使用指定的上游快照。请求失败绝不退化成全站抓取。
+          TAG=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '[.[] | select(.draft == false and .prerelease == false)][0].tag_name // ""')
+          if [[ -z "$TAG" ]]; then
+            SOURCE_REPO=wmefanit/hongguo-data
+            TAG=full-20261214-49244258815-1
           fi
-
-          LATEST_TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)
-          if [ -n "$LATEST_TAG" ]; then
-            echo "尝试拉取基线: $LATEST_TAG"
-            if gh release download "$LATEST_TAG" --repo "$GITHUB_REPOSITORY" --pattern "source_manifest.json.gz" --pattern "catalog.json.gz" --dir baseline --clobber; then
-              echo "has_baseline=true" >> "$GITHUB_OUTPUT"
-              echo "from_tag=$LATEST_TAG" >> "$GITHUB_OUTPUT"
-              echo "is_audit=$IS_AUDIT" >> "$GITHUB_OUTPUT"
-            else
-              echo "拉取基线失败，首次/回退无基线全量"
-              echo "has_baseline=false" >> "$GITHUB_OUTPUT"
-              echo "is_audit=true" >> "$GITHUB_OUTPUT"
-            fi
-          else
-            echo "未找到 Release，首次全量构建"
-            echo "has_baseline=false" >> "$GITHUB_OUTPUT"
-            echo "is_audit=true" >> "$GITHUB_OUTPUT"
+          [[ "$TAG" =~ ^full-[0-9]{8}-[0-9]+-[0-9]+$ ]]
+          echo "基线 $SOURCE_REPO@$TAG"
+          for file in source_manifest.json.gz catalog.json.gz; do
+            curl --fail --location --retry 3 --silent --show-error \
+              "https://github.com/$SOURCE_REPO/releases/download/$TAG/$file" -o "baseline/$file"
+          done
+          if [[ "$SOURCE_REPO" != "$GITHUB_REPOSITORY" ]]; then
+            gzip -dc baseline/catalog.json.gz | sha256sum | grep -q '^4ace10011bdf5190945bae9c4e818a6588762907c1bfa485296f2d9ac3a6f02a '
           fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Run Planner
         id: plan_step
+        env:
+          MODE: ${{ inputs.mode || 'incremental' }}
+          BASE_TAG: ${{ steps.base.outputs.tag }}
+          CONC: ${{ inputs.concurrency || '6' }}
+          LIMIT: ${{ inputs.limit || '0' }}
         run: |
-          mkdir -p plan_out
-          ARGS="--out-dir plan_out --parts 4"
-          if [ "${{ steps.base.outputs.has_baseline }}" = "true" ] && [ -f "baseline/source_manifest.json.gz" ]; then
-            if [ "${{ steps.base.outputs.is_audit }}" = "true" ]; then
-              # 审计构建：全量抓取修偏，但携带 baseline-manifest 以记录 from_tag / from_catalog_hash，使合表时能生成 Delta
-              ARGS="$ARGS --baseline-manifest baseline/source_manifest.json.gz --mode full"
-            else
-              ARGS="$ARGS --baseline-manifest baseline/source_manifest.json.gz --mode incremental"
-            fi
-          else
-            ARGS="$ARGS --mode full"
-          fi
-          node scripts/plan_run.mjs $ARGS
-
-          MODE=$(node -p "require('./plan_out/plan.json').mode")
-          UNCHANGED=$(node -p "require('./plan_out/plan.json').unchanged")
-          FROM_TAG=$(node -p "require('./plan_out/plan.json').from_tag || ''")
-          SHARDS=$(node -p "JSON.stringify(require('./plan_out/plan.json').shard_ids)")
-          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
-          echo "unchanged=$UNCHANGED" >> "$GITHUB_OUTPUT"
-          echo "from_tag=$FROM_TAG" >> "$GITHUB_OUTPUT"
-          echo "shards=$SHARDS" >> "$GITHUB_OUTPUT"
-          echo "has_baseline=${{ steps.base.outputs.has_baseline }}" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          [[ "$CONC" =~ ^([1-9]|10)$ && "$LIMIT" =~ ^(0|[1-9][0-9]*)$ ]]
+          PARTS=1
+          if [[ "$MODE" == full ]]; then PARTS=4; fi
+          node scripts/plan_run.mjs --out-dir plan_out --parts "$PARTS" \
+            --baseline-manifest baseline/source_manifest.json.gz --mode "$MODE"
+          node -e '
+            const p = require("./plan_out/plan.json");
+            if (p.from_tag !== process.env.BASE_TAG) throw new Error("清单与基线标签不一致");
+            const tasks = p.shards.flatMap(s => s.parts.filter(t => t.fetch_count)
+              .map(t => ({shard: s.shard, part: t.part})));
+            // 只有删除项时也要进入合并。
+            if (!tasks.length) tasks.push({shard: p.shard_ids[0], part: 0});
+            console.log("shards=" + JSON.stringify(tasks));
+            console.log("unchanged=" + p.unchanged);
+          ' >> "$GITHUB_OUTPUT"
 
       - name: Upload plan artifact
         uses: actions/upload-artifact@v4
@@ -113,12 +107,12 @@ jobs:
           path: plan_out/
           retention-days: 2
 
-      - name: Upload baseline catalog if present
-        if: steps.base.outputs.has_baseline == 'true'
+      - name: Upload baseline catalog
         uses: actions/upload-artifact@v4
         with:
           name: baseline-catalog
           path: baseline/catalog.json.gz
+          compression-level: 0
           retention-days: 2
 
   shard:
@@ -128,16 +122,16 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix:
         # 分片列表由 plan job 动态输出（源自上游 Sitemap 总索引），上游扩容自动跟随，不再写死
-        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
-        part: [0, 1, 2, 3]
+        include: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Download plan
         uses: actions/download-artifact@v4
@@ -154,9 +148,9 @@ jobs:
           set -o pipefail
           mkdir -p shards
           PLAN_FILE="plan/plan_${{ matrix.shard }}_${{ matrix.part }}.json"
-          ARGS="--shard ${{ matrix.shard }} --part ${{ matrix.part }} --plan-file $PLAN_FILE --concurrency $CONC --out-dir shards"
-          if [ "$LIMIT" != "0" ]; then ARGS="$ARGS --limit $LIMIT"; fi
-          node scripts/build_shard.mjs $ARGS 2>&1 | tee -a "shard_${{ matrix.shard }}_${{ matrix.part }}.log"
+          node scripts/build_shard.mjs --shard ${{ matrix.shard }} --part ${{ matrix.part }} \
+            --plan-file "$PLAN_FILE" --concurrency "$CONC" --limit "$LIMIT" --delay 400 \
+            --out-dir shards 2>&1 | tee -a "shard_${{ matrix.shard }}_${{ matrix.part }}.log"
 
       - name: Upload shard artifact
         if: always()
@@ -166,18 +160,15 @@ jobs:
           path: |
             shards/
             shard_${{ matrix.shard }}_${{ matrix.part }}.log
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 7
 
   merge:
     needs: [plan, shard]
-    # 单分片失败不应阻断发布：只要 plan 成功且有变更，就照常合并。
-    # 数据缺口由 merge 内部的全局 0.5% 阈值把关，而不是由 job 依赖关系把关——
-    # 否则 114 个分片里 1 个失败就会让另外 99 个成功分片的数据全部作废。
-    # 用 !cancelled() 而非 always()：always() 在 workflow 被取消时仍返回 true，
-    # 会导致手动取消后 merge 照样执行、拿残缺产物合并并发布 Release。
-    # !cancelled() 保留「依赖失败仍合并」的原意，但取消即中止。
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.unchanged != 'true' }}
+    # 采样运行只留分片报告。任务中断、上传失败时不发布残缺目录。
+    if: needs.plan.outputs.unchanged != 'true' && (inputs.limit == '0' || inputs.limit == '')
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -185,7 +176,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Download plan
         uses: actions/download-artifact@v4
@@ -193,8 +184,7 @@ jobs:
           name: crawl-plan
           path: plan
 
-      - name: Download baseline catalog if present
-        if: needs.plan.outputs.has_baseline == 'true'
+      - name: Download baseline catalog
         uses: actions/download-artifact@v4
         with:
           name: baseline-catalog
@@ -215,7 +205,6 @@ jobs:
 
       - name: Prepare immutable release tag
         id: release_tag
-        if: ${{ github.event.inputs.publish != 'false' && (github.event.inputs.limit == '0' || github.event.inputs.limit == '') }}
         run: |
           # 每次 workflow attempt 使用独立 tag；绝不覆盖历史 delta 的 from_tag 基线。
           TAG="full-$(date -u +%Y%m%d)-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -223,25 +212,29 @@ jobs:
           echo "本次不可变 Release tag: $TAG"
 
       - name: Merge and generate delta
+        id: merge_catalog
         run: |
-          ARGS=(--plan-file plan/plan.json --in-dir shards --out-dir dist)
-          if [ -f "baseline/catalog.json.gz" ]; then
-            ARGS+=(--baseline-catalog baseline/catalog.json.gz)
-          fi
-          if [ -n "${{ steps.release_tag.outputs.tag }}" ]; then
-            ARGS+=(--to-tag "${{ steps.release_tag.outputs.tag }}")
-          fi
-          node scripts/merge_catalog.mjs "${ARGS[@]}"
+          node scripts/merge_catalog.mjs --plan-file plan/plan.json --in-dir shards --out-dir dist \
+            --baseline-catalog baseline/catalog.json.gz --to-tag "${{ steps.release_tag.outputs.tag }}"
+          node -e '
+            const s = require("./dist/summary.json");
+            if (!s.has_delta) throw new Error("缺少增量包");
+            console.log("changed=" + (s.delta.from_catalog_hash !== s.catalog_hash));
+          ' >> "$GITHUB_OUTPUT"
+          node -p "JSON.stringify(require('./dist/summary.json').quality)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload dist artifacts
         uses: actions/upload-artifact@v4
         with:
           name: catalog-dist
-          path: dist/
+          path: |
+            dist/*.gz
+            dist/*summary.json
+          compression-level: 0
           retention-days: 14
 
       - name: Publish release
-        if: ${{ github.event.inputs.publish != 'false' && (github.event.inputs.limit == '0' || github.event.inputs.limit == '') }}
+        if: inputs.publish != 'false' && steps.merge_catalog.outputs.changed == 'true' && github.ref_name == github.event.repository.default_branch
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release_tag.outputs.tag }}
@@ -259,6 +252,7 @@ jobs:
             import fs from "node:fs";
             const s = JSON.parse(fs.readFileSync("dist/summary.json", "utf8"));
             if (s.tag !== process.env.RELEASE_TAG) throw new Error(`summary tag 不一致: ${s.tag} != ${process.env.RELEASE_TAG}`);
+            if (!s.has_delta) throw new Error("缺少增量包");
             if (s.has_delta) {
               const d = JSON.parse(fs.readFileSync("dist/delta.summary.json", "utf8"));
               const deltaGz = fs.readFileSync("dist/catalog.delta.json.gz");
@@ -277,6 +271,7 @@ jobs:
 
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
             --title "短剧索引 $TAG ($TOTAL 部)" \
             --notes "$NOTES" \
             --latest \
