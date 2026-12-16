@@ -1,0 +1,97 @@
+name: Publish verified catalog artifact
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 已成功合并但未能发布的 Daily Hongguo Catalog 运行 ID
+        required: true
+      artifact_id:
+        description: 该次运行的 catalog-dist 构建产物 ID
+        required: true
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: build-full-catalog
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check provenance and download artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.run_id }}
+          ART: ${{ inputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN" =~ ^[0-9]+$ && "$ART" =~ ^[0-9]+$ ]]
+          api="repos/$GITHUB_REPOSITORY/actions"
+          gh api "$api/runs/$RUN" > run.json
+          gh api "$api/artifacts/$ART" > artifact.json
+          jq -e --arg repo "$GITHUB_REPOSITORY" --arg branch "$GITHUB_REF_NAME" \
+            '.path == ".github/workflows/build-all-shards.yml" and .head_repository.full_name == $repo
+             and .head_branch == $branch and (.event == "schedule" or .event == "workflow_dispatch")' run.json
+          SHA=$(jq -r .head_sha run.json)
+          jq -e --arg run "$RUN" --arg sha "$SHA" \
+            '.name == "catalog-dist" and (.workflow_run.id|tostring) == $run and .workflow_run.head_sha == $sha' artifact.json
+          gh api "$api/artifacts/$ART/zip" > dist.zip
+          echo "$(jq -r '.digest | sub("^sha256:"; "")' artifact.json)  dist.zip" | sha256sum --check -
+          unzip -q dist.zip catalog.json.gz catalog.delta.json.gz source_manifest.json.gz summary.json delta.summary.json -d dist
+          TAG=$(jq -r .tag dist/summary.json)
+          [[ "$TAG" =~ ^full-[0-9]{8}-$RUN-[0-9]+$ ]]
+          gzip -dc dist/catalog.json.gz | sha256sum | grep -F "$(jq -r .catalog_hash dist/summary.json)"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "BUILD_SHA=$SHA" >> "$GITHUB_ENV"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="$RELEASE_TAG"
+          test -n "$TAG"
+          TOTAL=$(node -p "require('./dist/summary.json').catalog_total")
+          BASE=$(node -p "require('./dist/delta.summary.json').from_tag")
+          CURRENT=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '[.[] | select(.draft == false and .prerelease == false)][0].tag_name // ""')
+          if [[ "${CURRENT:-full-20261214-49244258815-1}" != "$BASE" ]]; then
+            echo "::error::基线已发生变化，请重新规划，不能只重跑旧的合并步骤"
+            exit 1
+          fi
+
+          node --input-type=module <<'NODE'
+          import { createHash } from "node:crypto";
+          import fs from "node:fs";
+          const s = JSON.parse(fs.readFileSync("dist/summary.json", "utf8"));
+          const d = JSON.parse(fs.readFileSync("dist/delta.summary.json", "utf8"));
+          const deltaGz = fs.readFileSync("dist/catalog.delta.json.gz");
+          const actualDeltaSha = createHash("sha256").update(deltaGz).digest("hex");
+          if (s.tag !== process.env.RELEASE_TAG || !s.has_delta) throw new Error("发布标签不一致或缺少增量包");
+          if (JSON.stringify(d) !== JSON.stringify(s.delta)) throw new Error("增量摘要不一致");
+          if (d.to_tag !== s.tag || d.to_catalog_hash !== s.catalog_hash) throw new Error("增量目标与摘要不一致");
+          if (d.from_tag === d.to_tag || d.from_catalog_hash === d.to_catalog_hash) throw new Error("拒绝发布自引用或空增量");
+          if (actualDeltaSha !== d.delta_sha256) throw new Error("增量包 SHA256 不匹配");
+          const q = s.quality;
+          fs.writeFileSync("release.md", [
+            `生成时间 ${s.updated_at}`,
+            `增量基线 ${d.from_tag}，新增 ${d.added_count} 部，修改 ${d.modified_count} 部，删除 ${d.deleted_count} 部。`,
+            `站点地图 ${s.sitemap_unique_total} 条，缺失 ${q.missing} 条，暂留旧记录 ${q.retained_on_failure} 条。`,
+            `[实际构建提交](https://github.com/${process.env.GITHUB_REPOSITORY}/commit/${process.env.BUILD_SHA})`,
+          ].join("\n\n"));
+          NODE
+
+          # 运行期间默认分支可能已前进，使用 GitHub 默认分支打发布标签，并在说明中记录构建提交。
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "短剧索引 $TAG ($TOTAL 部)" \
+            --notes-file release.md \
+            --latest \
+            dist/catalog.json.gz dist/summary.json dist/source_manifest.json.gz \
+            dist/catalog.delta.json.gz dist/delta.summary.json
