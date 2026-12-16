@@ -12,6 +12,10 @@ on:
         default: 'incremental'
         type: choice
         options: [incremental, full]
+      merge_run_id:
+        description: '可选，复用本仓库一次已结束的完整日更抓取结果，仅重新合并和发布'
+        required: false
+        type: string
       refresh_ids:
         description: '可选，逗号分隔的历史剧集 ID，一并补齐元数据'
         required: false
@@ -41,6 +45,7 @@ concurrency:
 
 jobs:
   plan:
+    if: inputs.merge_run_id == ''
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
@@ -172,8 +177,12 @@ jobs:
   merge:
     needs: [plan, shard]
     # 采样运行只留分片报告。任务中断、上传失败时不发布残缺目录。
-    if: needs.plan.outputs.unchanged != 'true' && (inputs.limit == '0' || inputs.limit == '')
+    if: >-
+      !cancelled() && (inputs.limit == '0' || inputs.limit == '') &&
+      ((needs.plan.result == 'success' && needs.shard.result == 'success' && needs.plan.outputs.unchanged != 'true') ||
+       (inputs.merge_run_id != '' && github.ref_name == github.event.repository.default_branch))
     permissions:
+      actions: read
       contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -184,21 +193,42 @@ jobs:
         with:
           node-version: 22
 
+      - name: Verify source workflow
+        if: inputs.merge_run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ inputs.merge_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" > source-run.json
+          jq -e --arg repo "$GITHUB_REPOSITORY" --arg branch "$GITHUB_REF_NAME" \
+            '.path == ".github/workflows/build-all-shards.yml" and .head_repository.full_name == $repo
+             and .head_branch == $branch and .status == "completed" and .run_attempt == 1
+             and (.conclusion == "success" or .conclusion == "failure")
+             and (.event == "schedule" or .event == "workflow_dispatch")' source-run.json
+
       - name: Download plan
         uses: actions/download-artifact@v4
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.merge_run_id || github.run_id }}
           name: crawl-plan
           path: plan
 
       - name: Download baseline catalog
         uses: actions/download-artifact@v4
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.merge_run_id || github.run_id }}
           name: baseline-catalog
           path: baseline
 
       - name: Download shard artifacts
         uses: actions/download-artifact@v4
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.merge_run_id || github.run_id }}
           path: shards_raw
           pattern: shard-*
           merge-multiple: true
@@ -220,7 +250,7 @@ jobs:
       - name: Merge and generate delta
         id: merge_catalog
         run: |
-          node scripts/merge_catalog.mjs --plan-file plan/plan.json --in-dir shards --out-dir dist \
+          node scripts/merge_catalog.mjs --require-complete-reports --plan-file plan/plan.json --in-dir shards --out-dir dist \
             --baseline-catalog baseline/catalog.json.gz --to-tag "${{ steps.release_tag.outputs.tag }}"
           node -e '
             const s = require("./dist/summary.json");
@@ -273,6 +303,7 @@ jobs:
           fs.writeFileSync("release.md", [
             `生成时间 ${s.updated_at}`,
             `增量基线 ${d.from_tag}，新增 ${d.added_count} 部，修改 ${d.modified_count} 部，删除 ${d.deleted_count} 部。`,
+            `已保存扩展元数据 ${s.metadata.enriched} 部，旧版记录 ${s.metadata.legacy} 部。`,
             `站点地图 ${s.sitemap_unique_total} 条，缺失 ${q.missing} 条，暂留旧记录 ${q.retained_on_failure} 条。`,
             `[实际构建提交](https://github.com/${process.env.GITHUB_REPOSITORY}/commit/${process.env.GITHUB_SHA})`,
           ].join("\n\n"));

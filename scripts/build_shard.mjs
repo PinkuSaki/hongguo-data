@@ -47,6 +47,7 @@ export function parseCard(text, id) {
   try {
     // 接口通常返回字符串 ID。若改成超长整型，先按原始十进制文本保留，避免 JS 精度损失。
     const json = text.split(/\r?\n+data:\r?\n?/)[0] || '{}';
+    if (!json.trimStart().startsWith('{')) return { reason: 'bad_payload' };
     const exact = json.replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
       token => /^-?\d{16,}$/.test(token) ? '"' + token + '"' : token);
     base = JSON.parse(exact);
@@ -225,11 +226,9 @@ async function main() {
   // 数据缺口是「业务结果」，不是「工程故障」：部分失败只告警，由 merge 阶段的全局缺口阈值统一把关。
   // 局部 8% 阈值曾把 19.7% 的分片缺口判死，导致 99 个成功分片的数据全部无法发布。
   if (items.length > 0 && gapRatio > 0.08 && gap > 5) {
-    if (found.size === 0 && gone.size === 0 && !deadlineHit) {
-      // 一条都没抓到且非时限原因，说明是站点级封禁/网络中断等工程故障，保留红灯供人工介入；
-      // 产物仍会照常上传，merge 由全局阈值决定是否发布，不会阻断其余分片。
-      console.error(`[shard ${shard} part ${part}] 严重失败: 全部 ${items.length} 条均未取得结果`);
-      process.exit(1);
+    // 重试分片可能全是上一轮未取得的记录。完整报告交给合并器判断，整批失败仍拒绝发布。
+    if (found.size === 0 && gone.size === 0) {
+      console.warn(`::warning::分片 ${shard}/${part} 无有效结果，共 ${items.length} 条，将在后续增量中重试`);
     }
     console.warn(`[shard ${shard} part ${part}] 警告: 缺口比例 ${(gapRatio * 100).toFixed(1)}% (gap=${gap}/${items.length})，已记为 invalid 交由 merge 全局阈值判定`);
   }

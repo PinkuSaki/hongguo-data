@@ -6,17 +6,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createGzip, gunzipSync } from 'node:zlib';
+import { createGzip } from 'node:zlib';
+import { readCatalogFile, writeCatalogFile, hashRows } from '../lib/catalog_io.mjs';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 import {
   CATALOG_SCHEMA,
   sha256Hex,
   canonicalCatalog,
-  catalogBytes,
-  catalogHash,
+  compareCards,
   createSourceManifest,
-  diffCatalogs,
+  diffCanonicalCatalogs,
   normalizeCard,
 } from '../lib/catalog_util.js';
 
@@ -29,12 +29,10 @@ async function writeGzipFile(filePath, buffer) {
   await pipeline(Readable.from([buffer]), createGzip({ level: 9 }), fs.createWriteStream(filePath));
 }
 
-function loadBaseline(baselineCatalogPath) {
-  if (!baselineCatalogPath || !fs.existsSync(baselineCatalogPath)) return null;
-  const raw = baselineCatalogPath.endsWith('.gz')
-    ? gunzipSync(fs.readFileSync(baselineCatalogPath)).toString('utf8')
-    : fs.readFileSync(baselineCatalogPath, 'utf8');
-  return canonicalCatalog(JSON.parse(raw));
+async function loadBaseline(file) {
+  if (!file || !fs.existsSync(file)) return null;
+  const { rows } = await readCatalogFile(file);
+  return canonicalCatalog(rows, { inPlace: true });
 }
 
 async function main() {
@@ -43,15 +41,16 @@ async function main() {
   const outDir = path.resolve(arg('--out-dir', './dist'));
   const baselineCatalogPath = arg('--baseline-catalog', '');
   const toTag = arg('--to-tag', `full-${new Date().toISOString().replace(/[-:.]/g, '').replace('T', '-')}`);
+  const strictArtifacts = process.argv.includes('--require-complete-reports');
   fs.mkdirSync(outDir, { recursive: true });
 
   if (!fs.existsSync(planFile)) throw new Error(`找不到 plan 文件: ${planFile}`);
   const plan = JSON.parse(fs.readFileSync(planFile, 'utf8'));
-  const baselineCatalog = loadBaseline(baselineCatalogPath);
+  const baselineCatalog = await loadBaseline(baselineCatalogPath);
   if (plan.from_tag && !baselineCatalog) throw new Error('计划需要上版目录，拒绝在缺失基线时合并');
   const baselineMap = new Map((baselineCatalog || []).map((card) => [card.id, card]));
   if (baselineCatalog) {
-    const actualBaselineHash = catalogHash(baselineCatalog);
+    const actualBaselineHash = hashRows(baselineCatalog);
     if (!plan.from_catalog_hash || plan.from_catalog_hash !== actualBaselineHash) {
       throw new Error(`[Merge 致命错误] 计划基线哈希 ${plan.from_catalog_hash || '(缺失)'} 与实际 catalog ${actualBaselineHash} 不一致，拒绝生成断链 delta`);
     }
@@ -83,6 +82,9 @@ async function main() {
       const reportFile = path.join(shardsDir, `shard_${shard.shard}.part${part.part}_report.json`);
       const hasResult = fs.existsSync(resultFile);
       const hasReport = fs.existsSync(reportFile);
+      if (strictArtifacts && part.fetch_count && (!hasResult || !hasReport)) {
+        throw new Error(`未收到分片完整产物: ${shard.shard}/${part.part}`);
+      }
       // 分片 job 崩溃/超时/产物上传失败属「数据缺口」，不是「合并逻辑错误」。
       // 直接 throw 会让 1 个坏分片阻断其余 100+ 个成功分片的发布，故降级为 invalid，
       // 由下方全局缺口阈值（0.5%）统一决定是否值得发布。
@@ -102,6 +104,10 @@ async function main() {
       }
       if (fs.existsSync(reportFile)) {
         const rep = JSON.parse(fs.readFileSync(reportFile, 'utf8'));
+        if (strictArtifacts && (rep.shard !== shard.shard || rep.part !== part.part ||
+            rep.assigned !== part.fetch_count || rep.deadlineHit || rep.unaccounted !== 0)) {
+          throw new Error(`分片未完成或只运行了采样: ${shard.shard}/${part.part}`);
+        }
         for (const rawId of rep.goneIds || []) {
           const id = String(rawId);
           if (!plannedFetch.has(id) || crawledCatalog.has(id) || invalid.has(id) || gone.has(id)) throw new Error(`非法 gone 结果: ${id}`);
@@ -137,6 +143,7 @@ async function main() {
       unaccounted++;
     }
   }
+  if (strictArtifacts && unaccounted > 0) throw new Error(`分片有 ${unaccounted} 条请求无结果记录`);
   if (unaccounted > 0) {
     console.warn(`[Merge] 警告: ${unaccounted} 条计划抓取项无归因（分片早停/崩溃），已标记 invalid 待下轮重抓`);
   }
@@ -187,21 +194,17 @@ async function main() {
     throw new Error(`[Merge 致命错误] 异常缺口 ${gapCount} 超过 0.5% 阈值，拒绝发布`);
   }
 
-  const finalCatalog = canonicalCatalog([...finalCatalogMap.values()]);
-  const finalBytes = catalogBytes(finalCatalog);
-  const finalHash = sha256Hex(finalBytes);
+  // 基线和新卡都已规范化，未变化的卡片直接共享，避免重复复制演员表。
+  const finalCatalog = [...finalCatalogMap.values()].sort(compareCards);
+  const catalogGzPath = path.join(outDir, 'catalog.json.gz');
+  const { hash: finalHash, size: finalSize } = await writeCatalogFile(
+    finalCatalog, catalogGzPath, path.join(outDir, 'catalog.json'));
 
   const sourceManifest = createSourceManifest({
     tag: toTag,
     catalogHash: finalHash,
     entries: manifestEntries,
   });
-
-  // 输出全量 catalog.json / catalog.json.gz
-  const catalogJsonPath = path.join(outDir, 'catalog.json');
-  const catalogGzPath = path.join(outDir, 'catalog.json.gz');
-  fs.writeFileSync(catalogJsonPath, finalBytes);
-  await writeGzipFile(catalogGzPath, finalBytes);
 
   // 输出 source_manifest.json.gz
   const manifestBytes = Buffer.from(JSON.stringify(sourceManifest), 'utf8');
@@ -212,15 +215,13 @@ async function main() {
   let deltaSummary = null;
   if (baselineCatalog) {
     const baseHash = plan.from_catalog_hash; // 入口已与基线实际哈希核对
-    const delta = diffCatalogs(baselineCatalog, finalCatalog, {
+    const delta = diffCanonicalCatalogs(baselineCatalog, finalCatalog, {
       fromTag: plan.from_tag,
       toTag,
       fromCatalogHash: baseHash,
       toCatalogHash: finalHash,
     });
-    const deltaBytes = Buffer.from(JSON.stringify(delta), 'utf8');
-    fs.writeFileSync(path.join(outDir, 'catalog.delta.json'), deltaBytes);
-    await writeGzipFile(path.join(outDir, 'catalog.delta.json.gz'), deltaBytes);
+    await writeCatalogFile(delta, path.join(outDir, 'catalog.delta.json.gz'), path.join(outDir, 'catalog.delta.json'));
 
     const deltaGz = fs.readFileSync(path.join(outDir, 'catalog.delta.json.gz'));
     deltaSummary = {
@@ -242,7 +243,7 @@ async function main() {
     fs.writeFileSync(path.join(outDir, 'delta.summary.json'), JSON.stringify(deltaSummary, null, 2));
   }
 
-  const jsonMb = (finalBytes.length / 1024 / 1024).toFixed(2);
+  const jsonMb = (finalSize / 1024 / 1024).toFixed(2);
   const gzMb = (fs.statSync(catalogGzPath).size / 1024 / 1024).toFixed(2);
   const enriched = finalCatalog.filter(card => card.metadata?.version === 1).length;
   const summary = {
