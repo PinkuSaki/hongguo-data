@@ -239,40 +239,44 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release_tag.outputs.tag }}
         run: |
-          set -e
-          TAG="${{ steps.release_tag.outputs.tag }}"
+          set -euo pipefail
+          TAG="$RELEASE_TAG"
           test -n "$TAG"
           TOTAL=$(node -p "require('./dist/summary.json').catalog_total")
-          TIME=$(node -p "require('./dist/summary.json').updated_at")
-          NOTES="红果短剧全量+增量元数据索引 ($TOTAL 部)\n生成时间: $TIME"
-
-          # 发布前再次校验本次目标 tag、增量目标与 delta 资产摘要完全一致。
-          node --input-type=module -e '
-            import { createHash } from "node:crypto";
-            import fs from "node:fs";
-            const s = JSON.parse(fs.readFileSync("dist/summary.json", "utf8"));
-            if (s.tag !== process.env.RELEASE_TAG) throw new Error(`summary tag 不一致: ${s.tag} != ${process.env.RELEASE_TAG}`);
-            if (!s.has_delta) throw new Error("缺少增量包");
-            if (s.has_delta) {
-              const d = JSON.parse(fs.readFileSync("dist/delta.summary.json", "utf8"));
-              const deltaGz = fs.readFileSync("dist/catalog.delta.json.gz");
-              const actualDeltaSha = createHash("sha256").update(deltaGz).digest("hex");
-              if (d.to_tag !== s.tag || d.to_catalog_hash !== s.catalog_hash) throw new Error("delta 目标与 summary 不一致");
-              if (d.from_tag === d.to_tag) throw new Error(`delta 禁止自引用 Release: ${d.from_tag}`);
-              if (d.from_catalog_hash === d.to_catalog_hash) throw new Error("delta 起终哈希相同，拒绝发布");
-              if (actualDeltaSha !== d.delta_sha256) throw new Error(`delta 资产 SHA256 不匹配: ${actualDeltaSha} != ${d.delta_sha256}`);
-            }
-          '
-
-          FILES="dist/catalog.json.gz dist/summary.json dist/source_manifest.json.gz"
-          if [ -f "dist/catalog.delta.json.gz" ]; then
-            FILES="$FILES dist/catalog.delta.json.gz dist/delta.summary.json"
+          BASE=$(node -p "require('./dist/delta.summary.json').from_tag")
+          CURRENT=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '[.[] | select(.draft == false and .prerelease == false)][0].tag_name // ""')
+          if [[ "${CURRENT:-full-20261214-49244258815-1}" != "$BASE" ]]; then
+            echo "::error::基线已发生变化，请重新规划，不能只重跑旧的合并步骤"
+            exit 1
           fi
 
+          node --input-type=module <<'NODE'
+          import { createHash } from "node:crypto";
+          import fs from "node:fs";
+          const s = JSON.parse(fs.readFileSync("dist/summary.json", "utf8"));
+          const d = JSON.parse(fs.readFileSync("dist/delta.summary.json", "utf8"));
+          const deltaGz = fs.readFileSync("dist/catalog.delta.json.gz");
+          const actualDeltaSha = createHash("sha256").update(deltaGz).digest("hex");
+          if (s.tag !== process.env.RELEASE_TAG || !s.has_delta) throw new Error("发布标签不一致或缺少增量包");
+          if (JSON.stringify(d) !== JSON.stringify(s.delta)) throw new Error("增量摘要不一致");
+          if (d.to_tag !== s.tag || d.to_catalog_hash !== s.catalog_hash) throw new Error("增量目标与摘要不一致");
+          if (d.from_tag === d.to_tag || d.from_catalog_hash === d.to_catalog_hash) throw new Error("拒绝发布自引用或空增量");
+          if (actualDeltaSha !== d.delta_sha256) throw new Error("增量包 SHA256 不匹配");
+          const q = s.quality;
+          fs.writeFileSync("release.md", [
+            `生成时间 ${s.updated_at}`,
+            `增量基线 ${d.from_tag}，新增 ${d.added_count} 部，修改 ${d.modified_count} 部，删除 ${d.deleted_count} 部。`,
+            `站点地图 ${s.sitemap_unique_total} 条，缺失 ${q.missing} 条，暂留旧记录 ${q.retained_on_failure} 条。`,
+            `[实际构建提交](https://github.com/${process.env.GITHUB_REPOSITORY}/commit/${process.env.GITHUB_SHA})`,
+          ].join("\n\n"));
+          NODE
+
+          # 运行期间默认分支可能已前进，使用 GitHub 默认分支打发布标签，并在说明中记录构建提交。
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
             --title "短剧索引 $TAG ($TOTAL 部)" \
-            --notes "$NOTES" \
+            --notes-file release.md \
             --latest \
-            $FILES
+            dist/catalog.json.gz dist/summary.json dist/source_manifest.json.gz \
+            dist/catalog.delta.json.gz dist/delta.summary.json
