@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { normalizeCover, safeDate, normalizeCard } from '../lib/catalog_util.js';
+import { playerMetadata } from '../lib/player_metadata.js';
 import { fetchText as httpFetchText, createBreaker } from '../lib/http.mjs';
 
 const SITE = 'https://hongguoduanju.com';
@@ -41,15 +42,19 @@ function fetchText(url, opts = {}) {
   });
 }
 
-function parseCard(text, id) {
+export function parseCard(text, id) {
   let base = null;
   try {
-    base = JSON.parse(text.split(/\r?\n+data:\r?\n?/)[0] || '{}');
+    // 接口通常返回字符串 ID。若改成超长整型，先按原始十进制文本保留，避免 JS 精度损失。
+    const json = text.split(/\r?\n+data:\r?\n?/)[0] || '{}';
+    const exact = json.replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
+      token => /^-?\d{16,}$/.test(token) ? '"' + token + '"' : token);
+    base = JSON.parse(exact);
   } catch { return { reason: 'bad_payload' }; }
   const sd = base?.seriesDetail;
   if (typeof sd?.series_id === 'string' && sd.series_id && sd.series_id !== id) return { reason: 'wrong_id' };
   if (!sd) return { reason: base?.isSuccess === false ? 'loader_fail' : 'no_seriesDetail' };
-  const title = String(sd.series_name || sd.series_title || '').trim().split('\n')[0];
+  const title = String(sd.series_name || sd.series_title || '').trim();
   const eps = Number(sd.episode_cnt || sd.series_episode_info?.episode_cnt || 0);
   if (!title) return { reason: 'no_title' };
   if (!(eps > 0)) return { reason: 'no_episodes' };
@@ -60,11 +65,12 @@ function parseCard(text, id) {
       id,
       title,
       cover: normalizeCover(sd.series_cover),
-      intro: String(sd.series_intro || '').replace(/\s+/g, ' ').trim().slice(0, 50),
+      intro: String(sd.series_intro ?? ''),
       tags,
       eps,
       ch: '',
       new_at,
+      metadata: playerMetadata(base),
     },
   };
 }
@@ -112,7 +118,7 @@ async function main() {
     try {
       for (const raw of JSON.parse(fs.readFileSync(outFile, 'utf8'))) {
         const card = normalizeCard(raw);
-        if (card && allowed.has(card.id)) found.set(card.id, card);
+        if (card?.metadata && allowed.has(card.id)) found.set(card.id, card);
       }
     } catch {}
   }

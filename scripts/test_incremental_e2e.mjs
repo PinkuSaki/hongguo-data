@@ -15,6 +15,7 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import os from 'node:os';
 import { buildPlan } from './plan_run.mjs';
+import { parseCard } from './build_shard.mjs';
 import {
   canonicalCatalog,
   catalogBytes,
@@ -56,6 +57,10 @@ function ok(cond, title, details = '') {
 async function main() {
   console.log('=== 运行真实子进程与 Mock 上游集成测试 ===\n');
 
+  const longId = '7530119479875882009';
+  const parsed = parseCard('{"seriesDetail":{"series_id":7530119479875882009,"episode_cnt":1,"series_name":"测试","celebrities":[{"celebrity_id":7429227723668591897}]}}', longId);
+  ok(parsed.card?.metadata.celebrities[0].celebrity_id === '7429227723668591897', '未加引号的 19 位 ID 精确保留');
+  const fullIntro = '真实简介分段\n'.repeat(25) + '  结尾 😀';
   // 1. 基线数据构造（1000 部）
   const baseItems = [];
   const baseManifestEntries = [];
@@ -101,6 +106,11 @@ async function main() {
   ok(reviewPlans.filter(p => p.summary.total_fetch === 1 && !p.unchanged).length === 1
     && reviewPlans.filter(p => p.unchanged && p.summary.total_carried_gone === 1).length === 6,
     '未改日期的下架剧每周只复查一次');
+  const manual = buildPlan({
+    baselineManifest: baseManifest, refreshIds: [baseItems[0].id],
+    sitemaps: [{ shard: 1, entries: baseManifestEntries.map(([id, mod]) => [id, mod]) }],
+  });
+  ok(!manual.unchanged && manual.summary.total_fetch === 1, '手动补录只刷新所选 ID');
   const currentEntries = [{ id: oldGone, mod: oldMod }];
   const retryPlan = buildPlan({
     sitemaps: [{ shard: 1, entries: [[oldGone, '2026-10-02'], ['123', oldMod]] }],
@@ -160,11 +170,23 @@ async function main() {
       const numId = Number(id.slice(-4));
       const payload = {
         isSuccess: true,
+        req: { cookie: 'DO_NOT_EXPORT' }, protectedPlayback: 'DO_NOT_EXPORT',
+        seriesSocialInfo: { series_favorite_count: '0' },
+        episodeSocialInfo: { episode_like_count: '37', reviews: { total_count: '59', reviews: ['DO_NOT_EXPORT'] } },
+        publicVideoSeo: { width: 720, height: 1280, durationSeconds: 99, itemId: 'v1', private: 'DO_NOT_EXPORT' },
+        vid: 'v1', episodeSummaries: [{ episode: 1, summary: '第一集' }],
         seriesDetail: {
           series_name: numId > 1000 ? `新剧_${numId}` : `已改剧名_${numId}`,
           episode_cnt: 100,
           series_cover: `https://p3-novel.byteimg.com/novel-pic/img_${id}.jpg`,
-          series_intro: `简介_${id}`,
+          series_intro: fullIntro,
+          series_id: id,
+          record_number: '备案-123',
+          accessible_episode_cnt: 8, pay_type: 0, episode_right_text: '已完结',
+          celebrities: [{ celebrity_id: longId, nickname: '演员', avatar: 'https://example.com/image', sub_title: '角色', is_label: false }],
+          season_info: { series_group_id: longId },
+          series_episode_info: { episode_cnt: 100, episode_total_cnt: 102, series_status: 1 },
+          vid_list: ['v1', 'v2'],
           tags: ['都市', '豪门', '重生', '爱情', '逆袭', '悬疑', '家庭', '剧情'],
           first_visible_time: Math.floor(new Date('2026-10-02T12:00:00Z').getTime() / 1000),
         },
@@ -234,6 +256,20 @@ async function main() {
     ]);
 
     const summary = JSON.parse(fs.readFileSync(path.join(distDir, 'summary.json'), 'utf8'));
+    const saved = JSON.parse(gunzipSync(fs.readFileSync(path.join(distDir, 'catalog.json.gz'))));
+    const changes = JSON.parse(gunzipSync(fs.readFileSync(path.join(distDir, 'catalog.delta.json.gz'))));
+    ok(summary.metadata.enriched === 50 && summary.metadata.legacy === 970 &&
+      saved.filter(c => !c.metadata).length === 970, '旧卡片无虚构字段，仅成功抓取的条目记为已升级');
+    for (const list of [changes.added, changes.modified]) {
+      const row = list[0], m = row.metadata;
+      ok(row.intro === fullIntro && m.record_number === '备案-123' && m.first_visible_time > 0 &&
+        m.celebrities[0].celebrity_id === longId && m.episode_right_text === '已完结' && m.pay_type === 0 &&
+        m.accessible_episode_cnt === 8 && m.series_episode_info.episode_total_cnt === 102 &&
+        m.season_info.series_group_id === longId && m.series_social_info.series_favorite_count === '0' &&
+        m.episode.episode_like_count === '37' && m.episode.review_count === '59' && m.episode.durationSeconds === 99 &&
+        m.vid_list.length === 2 && m.episode_summaries[0].summary === '第一集' &&
+        !JSON.stringify(row).includes('DO_NOT_EXPORT'), '增量保留完整简介、演员、备案、收藏和分集统计，排除私有字段');
+    }
     const next = JSON.parse(gunzipSync(fs.readFileSync(path.join(distDir, 'source_manifest.json.gz'))));
     const nextPlan = buildPlan({ sitemaps: [{ shard: 1, entries: plan.sitemap_entries }], baselineManifest: next });
     ok(!requestedPlayerIds.has(oldGone) && summary.quality.carried_gone === 1 && summary.quality.missing === 0

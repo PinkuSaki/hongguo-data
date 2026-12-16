@@ -12,6 +12,10 @@ on:
         default: 'incremental'
         type: choice
         options: [incremental, full]
+      refresh_ids:
+        description: '可选，逗号分隔的历史剧集 ID，一并补齐元数据'
+        required: false
+        type: string
       concurrency:
         description: '单 job 并发请求数'
         required: false
@@ -80,6 +84,7 @@ jobs:
         env:
           MODE: ${{ inputs.mode || 'incremental' }}
           BASE_TAG: ${{ steps.base.outputs.tag }}
+          REFRESH_IDS: ${{ inputs.refresh_ids }}
           CONC: ${{ inputs.concurrency || '6' }}
           LIMIT: ${{ inputs.limit || '0' }}
         run: |
@@ -88,7 +93,8 @@ jobs:
           PARTS=1
           if [[ "$MODE" == full ]]; then PARTS=4; fi
           node scripts/plan_run.mjs --out-dir plan_out --parts "$PARTS" \
-            --baseline-manifest baseline/source_manifest.json.gz --mode "$MODE" --review-day "$(date -u +%w)"
+            --baseline-manifest baseline/source_manifest.json.gz --mode "$MODE" --review-day "$(date -u +%w)" \
+            --refresh-ids "$REFRESH_IDS"
           node -e '
             const p = require("./plan_out/plan.json");
             if (p.from_tag !== process.env.BASE_TAG) throw new Error("清单与基线标签不一致");

@@ -244,6 +244,7 @@ async function main() {
 
   const jsonMb = (finalBytes.length / 1024 / 1024).toFixed(2);
   const gzMb = (fs.statSync(catalogGzPath).size / 1024 / 1024).toFixed(2);
+  const enriched = finalCatalog.filter(card => card.metadata?.version === 1).length;
   const summary = {
     schema: CATALOG_SCHEMA,
     tag: toTag,
@@ -257,6 +258,7 @@ async function main() {
       retained_on_failure: retainedOnFailure, missing: gapCount,
     },
     catalog_total: finalCatalog.length,
+    metadata: { version: 1, enriched, legacy: finalCatalog.length - enriched },
     catalog_hash: finalHash,
     source_hash: sourceManifest.source_hash,
     json_size_mb: Number(jsonMb),

@@ -70,7 +70,9 @@ function loadBaseline(baselineManifestPath) {
   return validateSourceManifest(JSON.parse(raw));
 }
 
-export function buildPlan({ sitemaps, baselineManifest, parts = 4, mode = 'incremental', reviewDay = null }) {
+export function buildPlan({ sitemaps, baselineManifest, parts = 4, mode = 'incremental', reviewDay = null, refreshIds = [] }) {
+  const refresh = new Set(refreshIds);
+  if ([...refresh].some(id => !/^\d+$/.test(id))) throw new Error('补抓参数必须为逗号分隔的数字 ID');
   if (reviewDay !== null && (!Number.isInteger(reviewDay) || reviewDay < 0 || reviewDay > 6)) {
     throw new Error('下架复查日期应为 0 到 6 的星期编号');
   }
@@ -88,6 +90,9 @@ export function buildPlan({ sitemaps, baselineManifest, parts = 4, mode = 'incre
     }
   }
 
+  for (const id of refresh) {
+    if (!allCurrent.has(id)) throw new Error(`手动补抓 ID 不在当前站点地图中: ${id}`);
+  }
   const shardIds = sitemaps.map((item) => item.shard);
   const currentManifestEntries = [];
   const carriedGone = [];
@@ -105,7 +110,7 @@ export function buildPlan({ sitemaps, baselineManifest, parts = 4, mode = 'incre
   for (const [id, { shard, lastmod }] of allCurrent.entries()) {
     const base = baselineEntries.get(id);
     // 部分剧集恢复时 lastmod 没变。按 ID 分成七组轮查，未轮到的沿用原状态。
-    const unchangedMod = !isFull && base && base.lastmod === lastmod;
+    const unchangedMod = !isFull && !refresh.has(id) && base && base.lastmod === lastmod;
     const wasGone = unchangedMod && base.status === 'gone';
     const review = wasGone && reviewDay !== null && partForId(id, 7) === reviewDay;
     if (review) reviewedGone++;
@@ -141,7 +146,7 @@ export function buildPlan({ sitemaps, baselineManifest, parts = 4, mode = 'incre
   const manifestEntriesSorted = normalizeManifestEntries(currentManifestEntries);
   const currentSourceHash = sourceHash(manifestEntriesSorted);
   const sitemapEntriesSorted = normalizeManifestEntries(currentManifestEntries).map(([id, mod]) => [id, mod]);
-  const unchanged = Boolean(baselineManifest && baselineManifest.source_hash === currentSourceHash && !isFull);
+  const unchanged = Boolean(baselineManifest && baselineManifest.source_hash === currentSourceHash && !isFull && !refresh.size);
   const totalFetch = shards.reduce((sum, s) => sum + s.fetch_count, 0);
   const totalReuse = shards.reduce((sum, s) => sum + s.reuse_count, 0);
 
@@ -183,7 +188,8 @@ async function main() {
   if (baselineManifestPath && !baselineManifest) throw new Error('指定的基线清单不存在');
   const day = arg('--review-day', null);
   const reviewDay = day === null ? null : Number(day);
-  const plan = buildPlan({ sitemaps, baselineManifest, parts, mode, reviewDay });
+  const refreshIds = arg('--refresh-ids', '').split(',').map(id => id.trim()).filter(Boolean);
+  const plan = buildPlan({ sitemaps, baselineManifest, parts, mode, reviewDay, refreshIds });
   console.log(`[Plan] 下架状态沿用 ${plan.summary.total_carried_gone} 条，轮查 ${plan.summary.total_review_gone} 条`);
 
   fs.writeFileSync(path.join(outDir, 'plan.json'), JSON.stringify(plan, null, 2));
