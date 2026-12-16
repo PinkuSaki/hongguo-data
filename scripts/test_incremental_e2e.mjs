@@ -16,6 +16,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import os from 'node:os';
 import { buildPlan } from './plan_run.mjs';
 import { parseCard } from './build_shard.mjs';
+import { readCatalogFile, writeCatalogFile } from '../lib/catalog_io.mjs';
 import {
   canonicalCatalog,
   catalogBytes,
@@ -61,6 +62,16 @@ async function main() {
   const parsed = parseCard('{"seriesDetail":{"series_id":7530119479875882009,"episode_cnt":1,"series_name":"测试","celebrities":[{"celebrity_id":7429227723668591897}]}}', longId);
   ok(parsed.card?.metadata.celebrities[0].celebrity_id === '7429227723668591897', '未加引号的 19 位 ID 精确保留');
   const fullIntro = '真实简介分段\n'.repeat(25) + '  结尾 😀';
+  const largeFile = path.join(testDir, 'large.json.gz');
+  const largeRows = Array.from({ length: 1200 }, (_, i) => ({
+    id: String(i), intro: fullIntro + '转义字符 " \\ [] {},', metadata: { categories: [{ name: '分类' }] },
+  }));
+  await writeCatalogFile(largeRows, largeFile);
+  const decoded = await readCatalogFile(largeFile);
+  ok(JSON.stringify(decoded.rows) === JSON.stringify(largeRows) &&
+    gunzipSync(fs.readFileSync(largeFile)).equals(Buffer.from(JSON.stringify(largeRows))),
+    '多块 JSON 的换行、中文、转义引号和嵌套数组逐字节一致');
+
   // 1. 基线数据构造（1000 部）
   const baseItems = [];
   const baseManifestEntries = [];
@@ -252,7 +263,7 @@ async function main() {
       '--in-dir', shardsDir,
       '--out-dir', distDir,
       '--baseline-catalog', path.join(baselineDir, 'catalog.json.gz'),
-      '--to-tag', 'full-20261002',
+      '--to-tag', 'full-20261002', '--require-complete-reports',
     ]);
 
     const summary = JSON.parse(fs.readFileSync(path.join(distDir, 'summary.json'), 'utf8'));
@@ -307,6 +318,23 @@ async function main() {
       await run(process.execPath, [...applyArgs.slice(0, 3), rejected, applyArgs[4], broken]);
     } catch (e) { rejectedCorrupt = /SHA256/.test(String(e)); }
     ok(rejectedCorrupt && !fs.existsSync(rejected), '损坏增量不会写出目录');
+
+    const reportFile = path.join(shardsDir, fs.readdirSync(shardsDir).find(n => n.endsWith('_report.json')));
+    const originalReport = fs.readFileSync(reportFile);
+    const partial = JSON.parse(originalReport);
+    partial.assigned += 1;
+    fs.writeFileSync(reportFile, JSON.stringify(partial));
+    let rejectedPartial = false;
+    try {
+      await run(process.execPath, [
+        path.join(REPO_DIR, 'scripts/merge_catalog.mjs'), '--require-complete-reports',
+        '--plan-file', path.join(planDir, 'plan.json'), '--in-dir', shardsDir,
+        '--out-dir', path.join(testDir, 'dist_partial'),
+        '--baseline-catalog', path.join(baselineDir, 'catalog.json.gz'),
+      ]);
+    } catch (e) { rejectedPartial = /分片未完成/.test(String(e)); }
+    finally { fs.writeFileSync(reportFile, originalReport); }
+    ok(rejectedPartial, '禁止把采样或任务数量不一致的报告当作正式分片复用');
 
     // 错计划/错基线必须在 merge 早期失败，不能生成看似有效的 delta。
     const badPlanPath = path.join(testDir, 'plan', 'plan_bad_baseline.json');

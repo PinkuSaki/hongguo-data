@@ -24,7 +24,29 @@
 | `delta.summary.json` | 增量起止版本、哈希、增删改数量 |
 | `source_manifest.json.gz` | 供下一轮规划使用，记录 ID、修改时间和状态 |
 
-剧集字段有 `id`（字符串）、`title`、`cover`、`intro`（前 50 字）、`tags`、`eps`、`ch`、`new_at`。后续抓取保留完整题材标签，复用的旧记录仍为旧版标签。
+## 播放页元数据
+
+原有 `id`、`title`、`cover`、`intro`、`tags`、`eps`、`ch`、`new_at` 字段保留。新抓取的 `intro` 保存接口返回的完整文本，包括换行。题材标签不设个数上限。原有 `ch` 仍是兼容占位，`new_at` 仍按 UTC 取日期。
+
+新抓取记录带有 `metadata.version = 1`。各字段均来自同一次公开播放器请求，按接口实际返回情况保存。缺失与数值 0、空数组的含义不同。剧集和演员等长 ID 按字符串保存。
+
+| `metadata` 下的字段 | 内容 |
+| --- | --- |
+| `captured_at`、`first_visible_time` | 本次抓取时间和接口原始首次可见时间戳 |
+| `record_number`、`pay_type`、`episode_right_text`、`accessible_episode_cnt` | 备案号、付费类型、剧集说明、可看集数 |
+| `series_episode_info`、`season_info` | 当前集数、总集数、剧集状态和系列关联 |
+| `celebrities` | 演员 ID、昵称、头像链接、副标题和标签标志 |
+| `series_social_info` | 整部剧的收藏数，以及响应中实际提供的其他剧集指标 |
+| `vid_list`、`episode_summaries`、`categories` | 本次返回的部分分集 ID、分集摘要和分类，不保证覆盖全部集数 |
+| `episode` | 当前分集 ID、点赞数、评论总数、时长、尺寸及海报链接等 |
+
+收藏数等是抓取时的快照，未重新抓取的剧目不会刷新这些值。分集的互动数字不能当作整部剧的总数。不会保存请求上下文、播放凭据、评论正文和评论者资料，也不额外请求详情页。
+
+旧版卡片仍保留原始字节，可能只含 50 字简介和 6 个标签。查看 `summary.json` 中的 `metadata.enriched` 和 `metadata.legacy` 可了解新旧格式覆盖量。新格式不代表每个可选字段都有值。
+
+手动执行日更时可在 `refresh_ids` 填写仍在站点地图中的剧集 ID，用英文逗号分隔，和常规增量一起补抓。留空只执行常规日更。需要复用已完成的首次运行时，单独填写 `merge_run_id`，仅重新合并原始分片。缺失报告、抽样、基线变化、整批失败或缺口超过门槛都会阻止发布。
+
+## 本地应用增量
 
 已有全量目录与配套摘要后，只需下载相邻版本的摘要和增量。用 Node.js 运行以下命令，生成新文件。若落后多版，按先后顺序追加每版的摘要与增量路径。
 
