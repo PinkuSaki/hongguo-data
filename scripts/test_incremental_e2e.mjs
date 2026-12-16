@@ -244,6 +244,27 @@ async function main() {
       `${deltaSummary.from_tag} -> ${deltaSummary.to_tag}`
     );
 
+    const baseSummaryPath = path.join(baselineDir, 'summary.json');
+    fs.writeFileSync(baseSummaryPath, JSON.stringify({
+      schema: baseManifest.schema, tag: baseManifest.tag, catalog_hash: baseManifest.catalog_hash, catalog_total: baseCatalog.length,
+    }));
+    const applied = path.join(testDir, 'applied.json.gz');
+    const applyArgs = [
+      path.join(REPO_DIR, 'scripts/apply_delta.mjs'), path.join(baselineDir, 'catalog.json.gz'),
+      baseSummaryPath, applied, path.join(distDir, 'summary.json'), path.join(distDir, 'catalog.delta.json.gz'),
+    ];
+    await run(process.execPath, applyArgs);
+    ok(gunzipSync(fs.readFileSync(applied)).equals(fs.readFileSync(path.join(distDir, 'catalog.json'))),
+      '离线增量应用与发布全量逐字节一致');
+    const broken = path.join(testDir, 'corrupt.delta.gz');
+    fs.writeFileSync(broken, 'corrupt');
+    const rejected = path.join(testDir, 'rejected.json.gz');
+    let rejectedCorrupt = false;
+    try {
+      await run(process.execPath, [...applyArgs.slice(0, 3), rejected, applyArgs[4], broken]);
+    } catch (e) { rejectedCorrupt = /SHA256/.test(String(e)); }
+    ok(rejectedCorrupt && !fs.existsSync(rejected), '损坏增量不会写出目录');
+
     // 错计划/错基线必须在 merge 早期失败，不能生成看似有效的 delta。
     const badPlanPath = path.join(testDir, 'plan', 'plan_bad_baseline.json');
     const badPlan = JSON.parse(fs.readFileSync(path.join(planDir, 'plan.json'), 'utf8'));
@@ -261,6 +282,26 @@ async function main() {
       ]);
     } catch (e) { mismatchedBaselineRejected = /计划基线哈希/.test(String(e)); }
     ok(mismatchedBaselineRejected, '计划基线与实际 catalog 哈希不一致时拒绝合并');
+
+    // 仅 6 条新增抓取失败，就会超过 1021 条站点地图的 0.5% 门槛。
+    const incomplete = path.join(testDir, 'incomplete');
+    fs.mkdirSync(incomplete);
+    const excluded = new Set(JSON.parse(fs.readFileSync(path.join(distDir, 'catalog.delta.json'))).added.slice(0, 6).map(c => c.id));
+    for (const name of fs.readdirSync(shardsDir)) {
+      const value = JSON.parse(fs.readFileSync(path.join(shardsDir, name)));
+      const kept = Array.isArray(value) ? value.filter(c => !excluded.has(c.id)) : value;
+      fs.writeFileSync(path.join(incomplete, name), JSON.stringify(kept));
+    }
+    let overThreshold = false;
+    try {
+      await run(process.execPath, [
+        path.join(REPO_DIR, 'scripts/merge_catalog.mjs'),
+        '--plan-file', path.join(planDir, 'plan.json'), '--in-dir', incomplete,
+        '--out-dir', path.join(testDir, 'dist_incomplete'),
+        '--baseline-catalog', path.join(baselineDir, 'catalog.json.gz'),
+      ]);
+    } catch (e) { overThreshold = /异常缺口 6 超过 0\.5%/.test(String(e)); }
+    ok(overThreshold, '异常缺口超过 0.5% 仍阻止发布');
 
     // 6b. 审计模式（full 全量抓取 + 携带基线）也必须产出 Delta
     //     —— 这是"周日/手动全量不再让下游退化为 80MB 全量"的核心保障，必须真实跑通
