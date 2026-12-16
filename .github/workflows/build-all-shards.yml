@@ -88,7 +88,7 @@ jobs:
           PARTS=1
           if [[ "$MODE" == full ]]; then PARTS=4; fi
           node scripts/plan_run.mjs --out-dir plan_out --parts "$PARTS" \
-            --baseline-manifest baseline/source_manifest.json.gz --mode "$MODE"
+            --baseline-manifest baseline/source_manifest.json.gz --mode "$MODE" --review-day "$(date -u +%w)"
           node -e '
             const p = require("./plan_out/plan.json");
             if (p.from_tag !== process.env.BASE_TAG) throw new Error("清单与基线标签不一致");

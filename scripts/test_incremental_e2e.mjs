@@ -94,6 +94,13 @@ async function main() {
   // 2. 构造今天的 Sitemap 条目（删 10 部，改 20 部，新增 30 部）
   // 注意：分片划分在下方 Mock 服务中按 SHARD_IDS 动态切分，此处只维护全量条目
   // 注入跨 Sitemap 重复 ID 与不同 lastmod（真实官网常态），检验归一化自愈
+  const reviewPlans = Array.from({ length: 7 }, (_, reviewDay) => buildPlan({
+    sitemaps: [{ shard: 1, entries: [[oldGone, oldMod]] }], reviewDay,
+    baselineManifest: createSourceManifest({ tag: 'prior', catalogHash: 'unused', entries: [[oldGone, oldMod, 'gone']] }),
+  }));
+  ok(reviewPlans.filter(p => p.summary.total_fetch === 1 && !p.unchanged).length === 1
+    && reviewPlans.filter(p => p.unchanged && p.summary.total_carried_gone === 1).length === 6,
+    '未改日期的下架剧每周只复查一次');
   const currentEntries = [{ id: oldGone, mod: oldMod }];
   const retryPlan = buildPlan({
     sitemaps: [{ shard: 1, entries: [[oldGone, '2026-10-02'], ['123', oldMod]] }],

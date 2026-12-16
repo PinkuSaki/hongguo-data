@@ -47,6 +47,7 @@ async function loadSitemaps(sitemapDir, site) {
   const indexXml = sitemapDir
     ? fs.readFileSync(path.join(sitemapDir, 'index.xml'), 'utf8')
     : await fetchText(`${site}/sitemap/hongguoduanju/index.xml`);
+  if (!/<\/sitemapindex>\s*$/.test(indexXml)) throw new Error('Sitemap 总索引不完整');
   const shardIds = parseSitemapIndex(indexXml);
 
   const sitemaps = [];
@@ -69,7 +70,10 @@ function loadBaseline(baselineManifestPath) {
   return validateSourceManifest(JSON.parse(raw));
 }
 
-export function buildPlan({ sitemaps, baselineManifest, parts = 4, mode = 'incremental' }) {
+export function buildPlan({ sitemaps, baselineManifest, parts = 4, mode = 'incremental', reviewDay = null }) {
+  if (reviewDay !== null && (!Number.isInteger(reviewDay) || reviewDay < 0 || reviewDay > 6)) {
+    throw new Error('下架复查日期应为 0 到 6 的星期编号');
+  }
   const isFull = mode === 'full' || !baselineManifest;
   const baselineEntries = new Map(baselineManifest ? baselineManifest.entries.map(([id, mod, st]) => [id, { lastmod: mod, status: st }]) : []);
   const allCurrent = new Map();
@@ -87,6 +91,7 @@ export function buildPlan({ sitemaps, baselineManifest, parts = 4, mode = 'incre
   const shardIds = sitemaps.map((item) => item.shard);
   const currentManifestEntries = [];
   const carriedGone = [];
+  let reviewedGone = 0;
   const shardBuckets = new Map();
   for (const s of shardIds) {
     shardBuckets.set(s, {
@@ -99,12 +104,15 @@ export function buildPlan({ sitemaps, baselineManifest, parts = 4, mode = 'incre
 
   for (const [id, { shard, lastmod }] of allCurrent.entries()) {
     const base = baselineEntries.get(id);
-    // 已确认的 404/410 在 lastmod 没变时沿用。临时失败 invalid 必须再次核实。
+    // 部分剧集恢复时 lastmod 没变。按 ID 分成七组轮查，未轮到的沿用原状态。
     const unchangedMod = !isFull && base && base.lastmod === lastmod;
-    const keepGone = unchangedMod && base.status === 'gone';
+    const wasGone = unchangedMod && base.status === 'gone';
+    const review = wasGone && reviewDay !== null && partForId(id, 7) === reviewDay;
+    if (review) reviewedGone++;
+    const keepGone = wasGone && !review;
     if (keepGone) carriedGone.push(id);
     currentManifestEntries.push([id, lastmod, keepGone ? 'gone' : 'ok']);
-    const needFetch = !unchangedMod || base.status === 'invalid';
+    const needFetch = !unchangedMod || base.status === 'invalid' || review;
     const part = partForId(id, parts);
     const sBucket = shardBuckets.get(shard);
     sBucket.total++;
@@ -151,6 +159,7 @@ export function buildPlan({ sitemaps, baselineManifest, parts = 4, mode = 'incre
       total_fetch: totalFetch,
       total_reuse: totalReuse,
       total_carried_gone: carriedGone.length,
+      total_review_gone: reviewedGone,
     },
     sitemap_entries: sitemapEntriesSorted,
     carried_gone: carriedGone,
@@ -172,8 +181,10 @@ async function main() {
   const sitemaps = await loadSitemaps(sitemapDir, site);
   const baselineManifest = loadBaseline(baselineManifestPath);
   if (baselineManifestPath && !baselineManifest) throw new Error('指定的基线清单不存在');
-  const plan = buildPlan({ sitemaps, baselineManifest, parts, mode });
-  console.log(`[Plan] 沿用已确认下架状态 ${plan.summary.total_carried_gone} 条`);
+  const day = arg('--review-day', null);
+  const reviewDay = day === null ? null : Number(day);
+  const plan = buildPlan({ sitemaps, baselineManifest, parts, mode, reviewDay });
+  console.log(`[Plan] 下架状态沿用 ${plan.summary.total_carried_gone} 条，轮查 ${plan.summary.total_review_gone} 条`);
 
   fs.writeFileSync(path.join(outDir, 'plan.json'), JSON.stringify(plan, null, 2));
   for (const s of plan.shards) {

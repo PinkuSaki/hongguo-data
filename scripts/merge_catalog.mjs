@@ -253,6 +253,7 @@ async function main() {
     quality: {
       planned: plannedFetch.size, fetched: fetchedCount, reused: reusedCount,
       confirmed_gone: gone.size - carriedGone.size, carried_gone: carriedGone.size,
+      reviewed_gone: plan.summary.total_review_gone || 0,
       retained_on_failure: retainedOnFailure, missing: gapCount,
     },
     catalog_total: finalCatalog.length,
