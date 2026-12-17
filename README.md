@@ -4,7 +4,7 @@
 
 ## 每日更新
 
-[Daily Hongguo Catalog](https://github.com/PinkuSaki/hongguo-data/actions/workflows/build-all-shards.yml) 在默认分支每天 UTC 19:00（北京时间、台北时间次日 03:00）计划执行，实际启动时间取决于 GitHub 排队。也可手动选择 `Run workflow`。
+[Daily Hongguo Catalog](https://github.com/PinkuSaki/hongguo-data/actions/workflows/build-all-shards.yml) 在默认分支每天中午 12:32（北京时间、台北时间，即 UTC 04:32）计划执行，实际启动时间取决于 GitHub 排队。也可手动选择 `Run workflow`。
 
 - 首次从上游固定版本 `full-20261214-49244258815-1` 起步，之后沿用本仓库最新正式版。下载或校验失败就停止。
 - 默认 `incremental`，按最新 Sitemap 的 ID 去重，抓取新增、修改和先前失败的条目。上次明确返回 404 或 410 且修改时间相同的记录按 ID 分七组，每天轮查一组以发现恢复上架的剧集，其余沿用 `gone`。手动 `full` 会重新核实所有条目。

@@ -2,8 +2,8 @@ name: Daily Hongguo Catalog
 
 on:
   schedule:
-    # 每天凌晨 03:00 (UTC 19:00) 计划执行
-    - cron: '0 19 * * *'
+    # 每天中午 12:32（北京时间、台北时间，即 UTC 04:32）计划执行
+    - cron: '32 4 * * *'
   workflow_dispatch:
     inputs:
       mode:
